@@ -29,8 +29,8 @@ if PROJECT_ROOT not in sys.path:
 import numpy as np
 import pandas as pd
 import wfdb
-from scipy.signal import resample_poly
-from sklearn.model_selection import GroupShuffleSplit
+from scipy.signal import resample, resample_poly
+from sklearn.model_selection import GroupShuffleSplit, StratifiedGroupKFold
 
 from ml.ptbxl.config import TARGET_CLASSES  # ['NORM','MI','STTC','HYP','WPW','LNGQT','CD']
 
@@ -43,13 +43,12 @@ CSV_PATH = os.path.join(MIMIC_WFDB_ROOT, "mimic_wpw_lngqt_subset.csv")
 OUTPUT_DIR = os.path.join(PROJECT_ROOT, "ml", "data", "mimic_processed_400hz")
 
 MIMIC_FS = 500          # MIMIC-IV-ECG native sampling rate (Hz)
-TARGET_FS = 400         # PTB-XL model input sampling rate (Hz)
-TARGET_LENGTH = 4096    # Exactly 4096 samples — matches ml/ptbxl/config.py INPUT_LENGTH
+TARGET_LENGTH = 4096    # Exactly 4096 samples over 10s — matches PTBXLSequence (1000 -> 4096)
 
-# Resample ratio: 500 Hz -> 400 Hz = downsample by factor 5/4
-# resample_poly(signal, up=4, down=5) reduces 5000 -> 4000, then we crop/pad to 4096
-RESAMPLE_UP = 4
-RESAMPLE_DOWN = 5
+# Exact rational ratio for 5000 samples (10s @ 500 Hz) -> 4096 samples:
+# gcd(4096, 5000) = 8  =>  up = 512, down = 625  (5000 * 512 / 625 = 4096 exact)
+RESAMPLE_UP = 512
+RESAMPLE_DOWN = 625
 
 # Standard PTB-XL 12-lead channel order (derived from wfdb sig_names in PTB-XL)
 PTBXL_LEAD_ORDER = ["I", "II", "III", "AVR", "AVL", "AVF",
@@ -122,68 +121,53 @@ def _sanitize(signal: np.ndarray) -> np.ndarray:
     return signal
 
 
-def _resample_to_target(signal: np.ndarray, source_fs: int = MIMIC_FS,
-                         target_fs: int = TARGET_FS,
+def _resample_to_target(signal: np.ndarray,
                          target_length: int = TARGET_LENGTH) -> np.ndarray:
     """
-    Resample signal from source_fs to target_fs using polyphase filtering
-    (scipy.signal.resample_poly), then crop or zero-pad to exactly target_length.
+    Resample the full 10-second MIMIC signal to exactly `target_length` (4096)
+    samples without trailing zero-padding, matching PTBXLSequence's temporal scale
+    (where 10s records are resampled to 4096 points).
 
-    For MIMIC 500 Hz -> 400 Hz:
-        resample_poly(signal, up=4, down=5) on a 5000-sample signal
-        yields 4000 samples. Zero-pad 96 samples to reach 4096.
+    For standard 5000-sample MIMIC records (10s @ 500 Hz):
+        resample_poly(signal, up=512, down=625, axis=0) produces exactly 4096
+        samples with anti-aliasing filtering and zero padding artifacts.
+    Fallback for non-5000 lengths: scipy.signal.resample(signal, 4096, axis=0).
 
     Args:
         signal:        Input (T_in, 12)
-        source_fs:     Source sampling rate in Hz
-        target_fs:     Target sampling rate in Hz
-        target_length: Exact output length in samples
+        target_length: Exact output length in samples (4096)
 
     Returns:
         Resampled signal, shape (target_length, 12), float32
     """
-    gcd = _gcd(target_fs, source_fs)
-    up = target_fs // gcd
-    down = source_fs // gcd
+    if signal.shape[0] == target_length:
+        return signal.astype(np.float32)
 
-    resampled = resample_poly(signal, up=up, down=down, axis=0)
-    resampled = resampled.astype(np.float32)
+    if signal.shape[0] == 5000 and target_length == 4096:
+        resampled = resample_poly(signal, up=RESAMPLE_UP, down=RESAMPLE_DOWN, axis=0)
+    else:
+        resampled = resample(signal, target_length, axis=0)
 
-    current_len = resampled.shape[0]
-    if current_len < target_length:
-        pad = np.zeros((target_length - current_len, 12), dtype=np.float32)
-        resampled = np.vstack([resampled, pad])
-    elif current_len > target_length:
-        resampled = resampled[:target_length]
-
-    return resampled
+    return resampled.astype(np.float32)
 
 
-def _gcd(a: int, b: int) -> int:
-    while b:
-        a, b = b, a % b
-    return a
-
-
-def _zscore_per_lead(signal: np.ndarray, eps: float = 1e-8) -> np.ndarray:
+def _remove_dc_offset(signal: np.ndarray) -> np.ndarray:
     """
-    Z-score normalization per lead (axis=0, temporal dimension).
+    Centers each lead around 0 mV without rescaling variance (no Z-score).
 
-    PTB-XL wfdb records deliver signals in physical units (mV). Both PTB-XL
-    and MIMIC are already in mV, so the amplitude scale is compatible. However,
-    Z-score brings each lead to zero mean / unit variance, reducing inter-patient
-    amplitude variability which is the primary domain gap between institutions.
+    Both PTB-XL and MIMIC WFDB records are stored in physical millivolts (mV)
+    with comparable amplitude std (~0.15–0.20 mV). PTBXLSequence does NOT apply
+    Z-score normalization; keeping MIMIC in raw mV (only removing small DC offset)
+    eliminates the ~5x amplitude domain shift that caused shortcut learning.
 
     Args:
         signal: (T, 12) float32 in mV
-        eps:    Numerical stability constant
 
     Returns:
-        Normalized signal (T, 12) float32
+        DC-centered signal (T, 12) float32 in mV
     """
     mean = signal.mean(axis=0, keepdims=True)
-    std = signal.std(axis=0, keepdims=True)
-    return ((signal - mean) / (std + eps)).astype(np.float32)
+    return (signal - mean).astype(np.float32)
 
 
 def process_single_record(wfdb_path_rel: str, verbose: bool = False) -> np.ndarray | None:
@@ -191,7 +175,7 @@ def process_single_record(wfdb_path_rel: str, verbose: bool = False) -> np.ndarr
     Full preprocessing pipeline for one MIMIC WFDB record.
 
     Returns:
-        Processed tensor of shape (4096, 12) in float32, or None on failure.
+        Processed tensor of shape (4096, 12) in float32 (physical mV), or None on failure.
     """
     full_path = os.path.join(MIMIC_WFDB_ROOT, wfdb_path_rel)
     try:
@@ -202,22 +186,19 @@ def process_single_record(wfdb_path_rel: str, verbose: bool = False) -> np.ndarr
         return None
 
     signal = record.p_signal.astype(np.float32)   # (T, N_leads)
-    sig_names = record.sig_name                     # e.g., ['I','II','III','aVR','aVL','aVF','V1'...]
+    sig_names = record.sig_name                     # e.g., ['I','II','III','aVR','aVF','aVL','V1'...]
 
-    # 1. Channel alignment by name (corrects aVL/aVF swap in MIMIC)
+    # 1. Channel alignment by name (corrects aVF/aVL swap in MIMIC)
     signal = _reorder_channels(signal, sig_names)
 
-    # 2. Sanitation: NaN/Inf → 0.0, amplitude clip ±20 mV
+    # 2. Sanitation: NaN/Inf -> 0.0, amplitude clip +-20 mV
     signal = _sanitize(signal)
 
-    # 3. Resample 500 Hz → 400 Hz, force exactly 4096 samples
-    signal = _resample_to_target(signal,
-                                  source_fs=MIMIC_FS,
-                                  target_fs=TARGET_FS,
-                                  target_length=TARGET_LENGTH)
+    # 3. Resample full 10s signal to exactly 4096 samples (matches PTBXLSequence)
+    signal = _resample_to_target(signal, target_length=TARGET_LENGTH)
 
-    # 4. Z-score normalization per lead
-    signal = _zscore_per_lead(signal)
+    # 4. Remove DC offset only — preserve mV scale identical to PTB-XL (no Z-score)
+    signal = _remove_dc_offset(signal)
 
     return signal
 
@@ -261,14 +242,20 @@ def run_preprocessing(dry_run: bool = False, verbose: bool = True) -> None:
         df = df.head(20)
         print("[!] DRY-RUN: Processing only 20 records for verification.")
 
-    # Group-aware train/test split (no subject_id leak)
-    gss = GroupShuffleSplit(n_splits=1, test_size=TEST_SIZE, random_state=RANDOM_SEED)
-    train_idx, test_idx = next(gss.split(df, groups=df["subject_id"]))
+    # Group-aware + stratified train/test split (no subject_id leak)
+    strat_label = (df["is_WPW"].astype(int) * 2 + df["is_LNGQT"].astype(int)).values
+    if not dry_run and len(np.unique(strat_label)) > 1:
+        sgkf = StratifiedGroupKFold(n_splits=5, shuffle=True, random_state=RANDOM_SEED)
+        train_idx, test_idx = next(sgkf.split(df, strat_label, groups=df["subject_id"]))
+    else:
+        gss = GroupShuffleSplit(n_splits=1, test_size=TEST_SIZE, random_state=RANDOM_SEED)
+        train_idx, test_idx = next(gss.split(df, groups=df["subject_id"]))
 
     df_train = df.iloc[train_idx].reset_index(drop=True)
     df_test  = df.iloc[test_idx].reset_index(drop=True)
 
-    print(f"[*] Split: train={len(df_train)}, test={len(df_test)} "
+    print(f"[*] Split: train={len(df_train)} (WPW={df_train['is_WPW'].sum()}, LNGQT={df_train['is_LNGQT'].sum()}), "
+          f"test={len(df_test)} (WPW={df_test['is_WPW'].sum()}, LNGQT={df_test['is_LNGQT'].sum()}) "
           f"(unique subjects: train={df_train['subject_id'].nunique()}, "
           f"test={df_test['subject_id'].nunique()})")
 

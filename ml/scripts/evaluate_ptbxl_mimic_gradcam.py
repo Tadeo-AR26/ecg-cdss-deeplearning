@@ -20,6 +20,7 @@ Usage:
 """
 
 import argparse
+import json
 import os
 import sys
 
@@ -44,6 +45,7 @@ from sklearn.metrics import (
     roc_auc_score,
     average_precision_score,
     precision_recall_fscore_support,
+    fbeta_score,
     multilabel_confusion_matrix,
 )
 
@@ -155,35 +157,46 @@ def compute_metrics(y_true: np.ndarray, y_pred_probs: np.ndarray,
     return pd.DataFrame(rows).set_index("Class")
 
 
+RARE_CLINICAL_CLASSES = {"WPW", "LNGQT"}
+
+
 def find_optimal_thresholds(y_true: np.ndarray, y_pred_probs: np.ndarray,
-                             grid_size: int = 91) -> dict[str, float]:
+                             grid_size: int = 91,
+                             rare_beta: float = 2.0) -> dict[str, float]:
     """
-    Per-class F1-maximizing threshold sweep over validation set.
+    Per-class threshold sweep over validation set:
+      - Superclasses (NORM, MI, STTC, HYP, CD): maximizes F1-Score (beta=1.0).
+      - Rare high-risk classes (WPW, LNGQT): maximizes F2-Score (beta=2.0),
+        weighting Recall 2x more than Precision to reduce clinical false negatives.
     """
     thresholds_grid = np.linspace(0.05, 0.95, grid_size)
     optimal = {}
 
-    print("\n" + "=" * 68)
-    print("  THRESHOLD SWEEP — F1 Maximization (Validation Set)")
-    print("=" * 68)
-    print(f"  {'Class':<10} | {'τ*':<6} | {'F1':>6} | {'Precision':>10} | {'Recall':>8}")
-    print("  " + "-" * 55)
+    print("\n" + "=" * 78)
+    print(f"  THRESHOLD SWEEP — F1 (Superclasses) / F{rare_beta:.0f} (WPW, LNGQT) on Val Set")
+    print("=" * 78)
+    print(f"  {'Class':<10} | {'Metric':<6} | {'τ*':<6} | {'Score':>6} | {'Precision':>10} | {'Recall':>8}")
+    print("  " + "-" * 65)
 
     for i, cls in enumerate(TARGET_CLASSES):
         y_t, y_p = y_true[:, i], y_pred_probs[:, i]
-        best_τ, best_f1, best_p, best_r = 0.5, -1.0, 0.0, 0.0
+        beta = rare_beta if cls in RARE_CLINICAL_CLASSES else 1.0
+        metric_lbl = f"F{beta:.0f}"
+        best_τ, best_score, best_p, best_r = 0.5, -1.0, 0.0, 0.0
 
         for τ in thresholds_grid:
-            p, r, f1, _ = precision_recall_fscore_support(
-                y_t, (y_p >= τ).astype(int), average="binary", zero_division=0
+            y_bin = (y_p >= τ).astype(int)
+            p, r, _, _ = precision_recall_fscore_support(
+                y_t, y_bin, average="binary", zero_division=0
             )
-            if f1 > best_f1:
-                best_f1, best_τ, best_p, best_r = f1, τ, p, r
+            score = fbeta_score(y_t, y_bin, beta=beta, zero_division=0)
+            if score > best_score:
+                best_score, best_τ, best_p, best_r = score, τ, p, r
 
-        optimal[cls] = float(best_τ)
-        print(f"  {cls:<10} | {best_τ:<6.2f} | {best_f1:>6.4f} | {best_p:>10.4f} | {best_r:>8.4f}")
+        optimal[cls] = round(float(best_τ), 2)
+        print(f"  {cls:<10} | {metric_lbl:<6} | {optimal[cls]:<6.2f} | {best_score:>6.4f} | {best_p:>10.4f} | {best_r:>8.4f}")
 
-    print("=" * 68)
+    print("=" * 78)
     return optimal
 
 
@@ -438,9 +451,19 @@ def main() -> None:
     print_metrics_table(metrics_s2, "PTB-XL TEST — Stage 2 (Fine-Tuned)")
     print_comparison_table(metrics_s1, metrics_s2)
 
+    ckpt_tag = os.path.splitext(os.path.basename(args.stage2_checkpoint))[0]
+    run_output_dir = os.path.join(STAGE2_PLOTS_DIR, ckpt_tag)
+    os.makedirs(run_output_dir, exist_ok=True)
+
     comparison = metrics_s1.add_suffix("_S1").join(metrics_s2.add_suffix("_S2"))
-    comparison.to_csv(os.path.join(STAGE2_PLOTS_DIR, "metrics_comparison_ptbxl_test.csv"))
-    print(f"[+] Metrics saved: metrics_comparison_ptbxl_test.csv")
+    csv_out = os.path.join(run_output_dir, f"metrics_comparison_ptbxl_test_{ckpt_tag}.csv")
+    comparison.to_csv(csv_out)
+    print(f"[+] Metrics saved: {csv_out}")
+
+    thresh_out = os.path.join(run_output_dir, f"optimal_thresholds_{ckpt_tag}.json")
+    with open(thresh_out, "w", encoding="utf-8") as f:
+        json.dump(optimal_thresholds, f, indent=2)
+    print(f"[+] Thresholds saved: {thresh_out}")
 
     # ------------------------------------------------------------------
     # 5. Evaluate on MIMIC External Hold-out
@@ -463,30 +486,36 @@ def main() -> None:
         print(f"  MIMIC test: {X_mimic_test.shape}, WPW={int(np.nansum(y_mimic_test[:,WPW_IDX]))}, "
               f"LNGQT={int(np.nansum(y_mimic_test[:,LNGQT_IDX]))}")
 
-        print("[*] Generating MIMIC predictions (Stage 2)...")
+        print("[*] Generating MIMIC predictions (Stage 1 vs Stage 2)...")
+        y_mimic_probs_s1 = model_s1.predict(X_mimic_test, batch_size=BATCH_SIZE, verbose=0)
         y_mimic_probs_s2 = model_s2.predict(X_mimic_test, batch_size=BATCH_SIZE, verbose=0)
 
-        print("\n" + "=" * 68)
-        print("  MIMIC EXTERNAL HOLD-OUT EVALUATION (Stage 2 — WPW & LNGQT only)")
-        print("=" * 68)
+        print("\n" + "=" * 78)
+        print("  MIMIC EXTERNAL HOLD-OUT EVALUATION (Stage 1 vs Stage 2 — WPW & LNGQT only)")
+        print("=" * 78)
         for cls_idx, cls in [(WPW_IDX, "WPW"), (LNGQT_IDX, "LNGQT")]:
             valid_mask = ~np.isnan(y_mimic_test_clipped[:, cls_idx])
             y_t_cls = y_mimic_test_clipped[valid_mask, cls_idx]
-            y_p_cls = y_mimic_probs_s2[valid_mask, cls_idx]
+            y_p_s1  = y_mimic_probs_s1[valid_mask, cls_idx]
+            y_p_s2  = y_mimic_probs_s2[valid_mask, cls_idx]
 
             if y_t_cls.sum() == 0:
                 print(f"  {cls}: No positive examples in test split.")
                 continue
 
-            roc = roc_auc_score(y_t_cls, y_p_cls)
-            pr  = average_precision_score(y_t_cls, y_p_cls)
-            τ   = optimal_thresholds.get(cls, 0.5)
-            prec, rec, f1, _ = precision_recall_fscore_support(
-                y_t_cls, (y_p_cls >= τ).astype(int), average="binary", zero_division=0
-            )
-            print(f"  {cls:<10} | ROC-AUC={roc:.4f} | PR-AUC={pr:.4f} | "
-                  f"Precision={prec:.4f} | Recall={rec:.4f} | F1={f1:.4f} | τ={τ:.2f}")
-        print("=" * 68)
+            for stage_lbl, y_p_cls, thresh_map in [
+                ("S1", y_p_s1, opt_thresh_s1),
+                ("S2", y_p_s2, optimal_thresholds),
+            ]:
+                roc = roc_auc_score(y_t_cls, y_p_cls)
+                pr  = average_precision_score(y_t_cls, y_p_cls)
+                τ   = thresh_map.get(cls, 0.5)
+                prec, rec, f1, _ = precision_recall_fscore_support(
+                    y_t_cls, (y_p_cls >= τ).astype(int), average="binary", zero_division=0
+                )
+                print(f"  {cls:<6} [{stage_lbl}] | ROC-AUC={roc:.4f} | PR-AUC={pr:.4f} | "
+                      f"Precision={prec:.4f} | Recall={rec:.4f} | F1={f1:.4f} | τ={τ:.2f}")
+        print("=" * 78)
 
     # ------------------------------------------------------------------
     # 6. 1D Grad-CAM — WPW and LNGQT positive cases
@@ -516,7 +545,7 @@ def main() -> None:
                     continue
 
                 save_path = os.path.join(
-                    STAGE2_PLOTS_DIR,
+                    run_output_dir,
                     f"gradcam_{cls_name.lower()}_sample_{k+1}.png"
                 )
                 plot_gradcam_ecg(
@@ -524,11 +553,11 @@ def main() -> None:
                     cam=cam,
                     prob=prob_cls,
                     class_name=cls_name,
-                    title=f"1D Grad-CAM | {cls_name} | MIMIC Test Sample #{k+1}",
+                    title=f"1D Grad-CAM ({ckpt_tag}) | {cls_name} | MIMIC Test Sample #{k+1}",
                     save_path=save_path,
                 )
 
-    print(f"\n[+] All plots saved to: {STAGE2_PLOTS_DIR}/")
+    print(f"\n[+] All plots saved to: {run_output_dir}/")
     print(f"[+] Optimal thresholds (Stage 2): {optimal_thresholds}")
     print("\n[+] Evaluation complete.")
 

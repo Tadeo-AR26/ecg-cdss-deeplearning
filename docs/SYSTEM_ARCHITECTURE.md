@@ -244,14 +244,14 @@ With the virtual environment active (`.venv`):
 | Input to model | 400 Hz / 4096 samples | 400 Hz / 4096 samples |
 | Lead order | Standard PTB-XL | MIMIC (aVL/aVF swapped → corrected by sig_name) |
 | Supervision scope | Full 7 classes | WPW + LNGQT only (-1.0 for all others) |
-| Split strategy | strat_fold (1-10) | GroupShuffleSplit by subject_id (80/20) |
+| Split strategy | strat_fold (1-10) | StratifiedGroupKFold by subject_id (80/20) |
 
 ### 6.2 New Scripts
 
 | Script | Purpose |
 |---|---|
-| ml/scripts/preprocess_mimic_wpw_lngqt.py | WFDB reader, channel alignment, resample_poly, Z-score, GroupShuffleSplit |
-| ml/scripts/finetune_ptbxl_mimic.py | Two-stage fine-tuning: MaskedBinaryFocalLoss, HybridECGSequence, WPW×3 oversample |
+| ml/scripts/preprocess_mimic_wpw_lngqt.py | WFDB reader, channel alignment, resample_poly (5000→4096), DC centering (mV), StratifiedGroupKFold |
+| ml/scripts/finetune_ptbxl_mimic.py | Two-stage fine-tuning: MaskedBinaryFocalLoss, HybridECGSequence, WPW×2 oversample & LNGQT 350/epoch cap |
 | ml/scripts/evaluate_ptbxl_mimic_gradcam.py | PTB-XL + MIMIC eval, threshold sweep, 1D Grad-CAM plots for WPW/LNGQT |
 
 ### 6.3 Execution Checklist

@@ -228,15 +228,16 @@ The MIMIC-IV-ECG subset was curated specifically to address the WPW/LNGQT imbala
 | WPW records (is_WPW=1) | 413 (confirmed by clinical report keyword matching) |
 | LNGQT records (is_LNGQT=1, QTc >= 480 ms, QRS < 120 ms) | 2,022 |
 | Native sampling rate | 500 Hz |
-| Resampled to | 400 Hz (4096 samples via resample_poly(up=4, down=5) + zero-pad) |
+| Resampled to | 4096 samples over 10s (`resample_poly(up=512, down=625)`, matching PTB-XL) |
 | Channel alignment | aVL/aVF swapped in MIMIC -> corrected by sig_name reordering |
-| Data split | 80/20 by subject_id (GroupShuffleSplit) |
+| Normalization | DC offset removal only (raw physical mV scale matching PTB-XL, no Z-score) |
+| Data split | 80/20 by subject_id (`StratifiedGroupKFold`) |
 | Label encoding | 1.0=positive, 0.0=negative, -1.0=unknown (superclasses masked in loss) |
 | Processed tensors location | ml/data/mimic_processed_400hz/ |
 
 **Critical preprocessing steps (see ml/scripts/preprocess_mimic_wpw_lngqt.py):**
 1. Read sig_name from WFDB header; map to canonical lead order [I, II, III, AVR, AVL, AVF, V1-V6]
-2. nan_to_num -> clip +/-20 mV -> resample_poly(up=4, down=5) -> pad/crop to 4096 -> Z-score per lead
+2. nan_to_num -> clip +/-20 mV -> resample_poly(up=512, down=625) to 4096 pts -> remove DC offset (raw mV)
 3. Labels: only WPW (idx=4) and LNGQT (idx=5) are confirmed; all other class columns set to -1.0
 
 ### 6.3 Mandatory Training Mitigations
@@ -291,7 +292,7 @@ The Ribeiro model (trained on CODE-15%) has its own label distribution. Its labe
 | Stage | Frozen Layers | Trainable Layers | LR | Max Epochs |
 |---|---|---|---|---|
 | **Stage A** | Full backbone (all Inception blocks) | Dense head only (`probabilities`, 128→7) | 1e-3 | 15 |
-| **Stage B** | First Inception block (`inc_block_1_*`) | Last Inception block (`inc_block_2_*`) + head | 2e-4 | 20 |
+| **Stage B** | First Inception block (`inc_block_1_*`) + all `BatchNormalization` layers | `Conv1D` layers of last Inception block (`inc_block_2_*`) + head | 1e-4 | 20 |
 
 ### 7.2 Loss Masking Design
 
@@ -314,10 +315,10 @@ loss = sum(masked_loss) / sum(mask)          # Average over supervised positions
 
 ### 7.3 Hybrid Dataset Composition
 
-| Source | Records | Supervision | WPW Oversampling |
+| Source | Records / Epoch | Supervision | Balancing |
 |---|---|---|---|
-| PTB-XL folds 1–8 | ~17,420 | Full 7-class | No |
-| MIMIC train (80%) | ~1,930 | WPW + LNGQT only | ×3 for WPW records |
+| PTB-XL folds 1–8 | ~17,418 | Full 7-class | — |
+| MIMIC train (80%) | WPW (~330×2) + LNGQT-only (capped 350/epoch, rotating) | WPW + LNGQT only | WPW ×2 oversampling + LNGQT rotating cap (350/epoch) |
 
 ### 7.4 Execution Order
 

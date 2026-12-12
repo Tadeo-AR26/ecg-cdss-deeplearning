@@ -73,8 +73,9 @@ MIMIC_ACTIVE_COLS = [WPW_IDX, LNGQT_IDX]
 # 'inc_block_2_*' = second Inception block: unfreeze in Stage B
 STAGE_B_UNFREEZE_PATTERN = "inc_block_2"
 
-# WPW oversampling ratio in the hybrid dataset
-WPW_OVERSAMPLE_FACTOR = 3
+# WPW oversampling ratio and LNGQT per-epoch cap in the hybrid dataset
+WPW_OVERSAMPLE_FACTOR = 2
+MAX_MIMIC_LNGQT_PER_EPOCH = 350
 
 
 # ---------------------------------------------------------------------------
@@ -149,9 +150,13 @@ class HybridECGSequence(tf.keras.utils.Sequence):
         - Labels: -1.0 for all columns except WPW (idx 4) and LNGQT (idx 5)
         - Already preprocessed as tensors in ml/data/mimic_processed_400hz/
 
-    WPW oversampling:
-        MIMIC WPW records (is_WPW=1) are repeated WPW_OVERSAMPLE_FACTOR times
-        in the index array to compensate for the 1:5 WPW/LNGQT ratio.
+    WPW oversampling & LNGQT per-epoch capping:
+        - MIMIC WPW records (is_WPW=1) are repeated `wpw_oversample_factor` times
+          (~660 samples/epoch). Since most WPW records have is_LNGQT=0, they also
+          act as in-domain MIMIC negatives for LNGQT.
+        - MIMIC LNGQT-only records (~1,600) are capped to `max_mimic_lngqt_per_epoch`
+          (default 350) per epoch via random rotation in `on_epoch_end()`, avoiding
+          LNGQT prior inflation while still cycling through all MIMIC LNGQT cases.
     """
 
     def __init__(
@@ -163,6 +168,8 @@ class HybridECGSequence(tf.keras.utils.Sequence):
         batch_size: int = BATCH_SIZE,
         shuffle: bool = True,
         augment: bool = True,
+        wpw_oversample_factor: int = WPW_OVERSAMPLE_FACTOR,
+        max_mimic_lngqt_per_epoch: int | None = MAX_MIMIC_LNGQT_PER_EPOCH,
     ):
         super().__init__()
         from ml.ptbxl.config import DATA_DIR, RAW_SAMPLING_RATE
@@ -173,35 +180,66 @@ class HybridECGSequence(tf.keras.utils.Sequence):
         self.ptbxl_filenames = ptbxl_df[file_col].values
         self.ptbxl_y = ptbxl_y.astype(np.float32)
 
-        # Build MIMIC index with WPW oversampling
-        n_mimic = len(mimic_X)
-        wpw_mask = mimic_y[:, WPW_IDX] > 0.5
-
-        mimic_indices = list(range(n_mimic))
-        wpw_indices = np.where(wpw_mask)[0].tolist()
-        # Repeat WPW records to boost representation
-        mimic_indices += wpw_indices * (WPW_OVERSAMPLE_FACTOR - 1)
-        mimic_indices = np.array(mimic_indices, dtype=np.int32)
-
         self.mimic_X = mimic_X
         self.mimic_y = mimic_y.astype(np.float32)
-        self.mimic_indices = mimic_indices
+        self.wpw_oversample_factor = max(1, int(wpw_oversample_factor))
+        self.max_mimic_lngqt_per_epoch = max_mimic_lngqt_per_epoch
+
+        # Partition MIMIC indices into WPW (includes co-occurring) vs LNGQT-only
+        wpw_mask = self.mimic_y[:, WPW_IDX] > 0.5
+        lngqt_only_mask = (~wpw_mask) & (self.mimic_y[:, LNGQT_IDX] > 0.5)
+        other_mask = (~wpw_mask) & (~lngqt_only_mask)
+
+        self.mimic_wpw_indices = np.where(wpw_mask)[0]
+        self.mimic_lngqt_only_indices = np.where(lngqt_only_mask)[0]
+        self.mimic_other_indices = np.where(other_mask)[0]
 
         self.batch_size = batch_size
         self.shuffle = shuffle
         self.augment = augment
         self.target_length = INPUT_LENGTH  # 4096
 
-        n_ptbxl = len(self.ptbxl_filenames)
-        n_mimic_eff = len(self.mimic_indices)
+        self.ptbxl_range = len(self.ptbxl_filenames)
+        self.mimic_indices = np.array([], dtype=np.int32)
+        self._build_epoch_indices()
 
-        # Unified index: [0..n_ptbxl) → PTB-XL, [n_ptbxl..) → MIMIC
-        self.ptbxl_range = n_ptbxl
-        self.total = n_ptbxl + n_mimic_eff
+        n_lngqt_eff = (
+            min(len(self.mimic_lngqt_only_indices), self.max_mimic_lngqt_per_epoch)
+            if self.max_mimic_lngqt_per_epoch is not None
+            else len(self.mimic_lngqt_only_indices)
+        )
+        print(
+            f"  [HybridSeq] PTB-XL: {self.ptbxl_range:,} | "
+            f"MIMIC WPW: {len(self.mimic_wpw_indices)}x{self.wpw_oversample_factor}="
+            f"{len(self.mimic_wpw_indices) * self.wpw_oversample_factor:,} | "
+            f"MIMIC LNGQT-only: {n_lngqt_eff}/{len(self.mimic_lngqt_only_indices)} | "
+            f"Total/epoch: {self.total:,}"
+        )
+
+    def _build_epoch_indices(self) -> None:
+        """Assemble MIMIC epoch subset (rotating LNGQT-only) and shuffle global indices."""
+        wpw_rep = np.repeat(self.mimic_wpw_indices, self.wpw_oversample_factor)
+
+        if (
+            self.max_mimic_lngqt_per_epoch is not None
+            and len(self.mimic_lngqt_only_indices) > self.max_mimic_lngqt_per_epoch
+        ):
+            lngqt_sub = np.random.choice(
+                self.mimic_lngqt_only_indices,
+                size=self.max_mimic_lngqt_per_epoch,
+                replace=False,
+            )
+        else:
+            lngqt_sub = self.mimic_lngqt_only_indices
+
+        self.mimic_indices = np.concatenate(
+            [wpw_rep, lngqt_sub, self.mimic_other_indices]
+        ).astype(np.int32)
+
+        self.total = self.ptbxl_range + len(self.mimic_indices)
         self.indices = np.arange(self.total)
-        self.on_epoch_end()
-
-        print(f"  [HybridSeq] PTB-XL: {n_ptbxl:,}  MIMIC (w/ WPW x{WPW_OVERSAMPLE_FACTOR}): {n_mimic_eff:,}  Total: {self.total:,}")
+        if self.shuffle:
+            np.random.shuffle(self.indices)
 
     def __len__(self) -> int:
         return int(np.ceil(self.total / self.batch_size))
@@ -242,25 +280,23 @@ class HybridECGSequence(tf.keras.utils.Sequence):
 
     @staticmethod
     def _augment(signal: np.ndarray) -> np.ndarray:
-        """PTB-XL augmentation: Gaussian noise + amplitude scaling."""
-        noise = np.random.normal(0, 0.02, signal.shape).astype(np.float32)
-        scale = np.random.uniform(0.9, 1.1)
+        """Signal augmentation in mV: gentle Gaussian noise + amplitude scaling."""
+        noise = np.random.normal(0, 0.015, signal.shape).astype(np.float32)
+        scale = np.random.uniform(0.90, 1.10)
         return (signal * scale + noise).astype(np.float32)
 
     @staticmethod
     def _augment_mimic(signal: np.ndarray, label: np.ndarray) -> np.ndarray:
         """
-        MIMIC augmentation — same as PTB-XL but gentler (avoid distorting delta wave).
-        No time-shifting, no lead swapping.
+        MIMIC augmentation — identical scale-safe mV augmentation as PTB-XL
+        (no time-shifting, no lead swapping, preserves delta wave & QT morphology).
         """
-        noise_sigma = 0.015  # Softer noise for WPW (preserve delta wave morphology)
-        noise = np.random.normal(0, noise_sigma, signal.shape).astype(np.float32)
+        noise = np.random.normal(0, 0.015, signal.shape).astype(np.float32)
         scale = np.random.uniform(0.92, 1.08)
         return (signal * scale + noise).astype(np.float32)
 
     def on_epoch_end(self) -> None:
-        if self.shuffle:
-            np.random.shuffle(self.indices)
+        self._build_epoch_indices()
 
 
 # ---------------------------------------------------------------------------
@@ -283,15 +319,19 @@ def freeze_backbone(model: tf.keras.Model) -> None:
 
 def unfreeze_last_inception_block(model: tf.keras.Model) -> None:
     """
-    Stage B: Unfreeze the last Inception block (inc_block_2_*) and the head.
-    All earlier layers (inc_block_1_*, initial conv/bn) remain frozen.
+    Stage B: Unfreeze the convolutional layers of the last Inception block
+    (inc_block_2_*) and the head. BatchNormalization layers stay frozen to
+    preserve PTB-XL running statistics across hospital domains.
     """
     for layer in model.layers:
-        if STAGE_B_UNFREEZE_PATTERN in layer.name or layer.name in ("feature_maps", "gap",
-                                                                      "head_dropout", "probabilities"):
+        if isinstance(layer, tf.keras.layers.BatchNormalization):
+            layer.trainable = False
+        elif STAGE_B_UNFREEZE_PATTERN in layer.name or layer.name in (
+            "feature_maps", "gap", "head_dropout", "probabilities"
+        ):
             layer.trainable = True
 
-    _report_trainable(model, label="Stage B — Last Inception block + head trainable")
+    _report_trainable(model, label="Stage B — Last Inception block (BN frozen) + head trainable")
 
 
 def _report_trainable(model: tf.keras.Model, label: str) -> None:
@@ -354,12 +394,18 @@ def run_training_stage(
         ),
     ]
 
-    try:
+    os.makedirs(tensorboard_log_dir, exist_ok=True)
+    callbacks.append(
+        tf.keras.callbacks.CSVLogger(os.path.join(tensorboard_log_dir, "history.csv"))
+    )
+
+    import importlib.util
+    if importlib.util.find_spec("tensorboard") is not None:
         callbacks.append(tf.keras.callbacks.TensorBoard(
             log_dir=tensorboard_log_dir, histogram_freq=0
         ))
-    except Exception as e:
-        print(f"[!] TensorBoard not available: {e}")
+    else:
+        print("[!] TensorBoard package not installed; skipping TensorBoard callback (CSVLogger active).")
 
     print(f"\n[*] === {stage_label} ===")
     history = model.fit(
@@ -382,6 +428,12 @@ def parse_args() -> argparse.Namespace:
                    help="Which training stage(s) to run (default: AB = both)")
     p.add_argument("--epochs-a", type=int, default=15, help="Epochs for Stage A (frozen backbone)")
     p.add_argument("--epochs-b", type=int, default=20, help="Epochs for Stage B (partial unfreeze)")
+    p.add_argument("--lr-a", type=float, default=1e-3, help="Learning rate for Stage A")
+    p.add_argument("--lr-b", type=float, default=1e-4, help="Learning rate for Stage B")
+    p.add_argument("--wpw-oversample", type=int, default=WPW_OVERSAMPLE_FACTOR,
+                   help="Oversampling factor for MIMIC WPW records per epoch (default: 2)")
+    p.add_argument("--max-mimic-lngqt", type=int, default=MAX_MIMIC_LNGQT_PER_EPOCH,
+                   help="Max MIMIC LNGQT-only records sampled per epoch (default: 350)")
     p.add_argument("--batch-size", type=int, default=BATCH_SIZE)
     p.add_argument("--dry-run", action="store_true",
                    help="Quick 2-epoch test with reduced data")
@@ -463,9 +515,9 @@ def main() -> None:
         df_train_ptbxl, y_train_ptbxl,
         X_mimic_train, y_mimic_train,
         batch_size=batch_size, shuffle=True, augment=True,
+        wpw_oversample_factor=args.wpw_oversample,
+        max_mimic_lngqt_per_epoch=args.max_mimic_lngqt,
     )
-    val_gen = tf.keras.utils.Sequence.__new__(tf.keras.utils.Sequence)
-    from ml.ptbxl.dataset import PTBXLSequence
     val_gen = PTBXLSequence(df_val_ptbxl, y_val_ptbxl_df,
                              batch_size=batch_size, shuffle=False, augment=False)
 
@@ -474,7 +526,7 @@ def main() -> None:
     # ------------------------------------------------------------------
     if args.stage in ("A", "AB"):
         freeze_backbone(model)
-        compile_model(model, lr=1e-3)
+        compile_model(model, lr=args.lr_a)
 
         ckpt_a = os.path.join(STAGE2_CHECKPOINTS_DIR, "best_model_stage2a.keras")
         log_a  = os.path.join(STAGE2_RUNS_DIR, "stage_a")
@@ -482,6 +534,7 @@ def main() -> None:
                            "STAGE A — Frozen Backbone", ckpt_a, log_a)
 
         print(f"\n[+] Stage A complete. Best checkpoint: {ckpt_a}")
+        print(f"[+] Evaluate Stage A first: python ml/scripts/evaluate_ptbxl_mimic_gradcam.py --stage2-checkpoint {ckpt_a}")
 
     # ------------------------------------------------------------------
     # 6. Stage B — Unfreeze last Inception block + head
@@ -494,7 +547,7 @@ def main() -> None:
                 model = tf.keras.models.load_model(ckpt_a, compile=False)
 
         unfreeze_last_inception_block(model)
-        compile_model(model, lr=2e-4)
+        compile_model(model, lr=args.lr_b)
 
         ckpt_b = os.path.join(STAGE2_CHECKPOINTS_DIR, "best_model_stage2b.keras")
         log_b  = os.path.join(STAGE2_RUNS_DIR, "stage_b")
@@ -502,7 +555,7 @@ def main() -> None:
                            "STAGE B — Partial Unfreeze (last Inception block)", ckpt_b, log_b)
 
         print(f"\n[+] Stage B complete. Best checkpoint: {ckpt_b}")
-        print(f"[+] Use this checkpoint for evaluation: python ml/scripts/evaluate_ptbxl_mimic_gradcam.py")
+        print(f"[+] Evaluate Stage B: python ml/scripts/evaluate_ptbxl_mimic_gradcam.py --stage2-checkpoint {ckpt_b}")
 
 
 if __name__ == "__main__":

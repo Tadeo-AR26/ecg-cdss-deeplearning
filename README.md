@@ -34,7 +34,7 @@ This system integrates three primary datasets and architectures:
 - **Data:** 2,413 unique patients with confirmed rare conditions:
   - **413 WPW records** (Wolff-Parkinson-White pattern).
   - **2,022 LNGQT records** (Long QT pattern: QTc Bazett $\ge$ 480 ms, QRS $<$ 120 ms).
-- **Preprocessing:** Native 500 Hz polyphase resampled to 400 Hz (4096 samples), channel realignment to fix swapped `aVF`/`aVL` leads, per-lead Z-score normalization, and patient-grouped 80/20 train/test split (`GroupShuffleSplit` by `subject_id`).
+- **Preprocessing:** Native 500 Hz polyphase resampled to 4096 samples (matching PTB-XL's 10s temporal grid), channel realignment to fix swapped `aVF`/`aVL` leads, DC-offset centering in physical mV (matching PTB-XL scale without Z-score distortion), and patient-grouped 80/20 train/test split (`StratifiedGroupKFold` by `subject_id`).
 - **Location:** `ml/data/mimic_subset_wfdb/` $\to$ processed tensors in `ml/data/mimic_processed_400hz/`.
 
 ### 3. Ribeiro et al. ResNet-1D & CODE-15% Dataset
